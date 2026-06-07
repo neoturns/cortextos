@@ -68,7 +68,12 @@ export async function POST(request: NextRequest) {
       fs.mkdirSync(inboxDir, { recursive: true });
     }
 
-    // Build message JSON (same schema as bus/send-message.sh)
+    // Build message JSON (same schema as bus/send-message.sh).
+    // `source: 'dashboard'` tags the inbox message so the fast-checker formats it as
+    // a USER MESSAGE and tells the agent to reply via send-mobile-reply (which the
+    // dashboard chat reads) instead of send-message/send-telegram. Without this on
+    // the inbox file (it was previously only on the history log), the reply never
+    // routed back to the dashboard.
     const message = {
       id: messageId,
       from: from,
@@ -77,6 +82,7 @@ export async function POST(request: NextRequest) {
       timestamp: new Date().toISOString(),
       text: text,
       reply_to: null,
+      source: 'dashboard',
     };
 
     // Atomic write: temp file then rename (same pattern as send-message.sh)
