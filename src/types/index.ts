@@ -22,6 +22,7 @@ export interface InboxMessage {
   timestamp: string; // ISO 8601
   text: string;
   reply_to: string | null;
+  source?: string; // origin tag (e.g. 'dashboard', 'mobile') set by the web/mobile UI so the fast-checker can route the reply back to that channel via send-mobile-reply
   sig?: string; // Security (H10): HMAC-SHA256 signature — optional for backwards compat
 }
 

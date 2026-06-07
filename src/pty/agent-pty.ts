@@ -1,6 +1,6 @@
 import { join } from 'path';
-import { existsSync, readFileSync, readdirSync } from 'fs';
-import { platform } from 'os';
+import { existsSync, readFileSync, readdirSync, mkdirSync, symlinkSync, lstatSync, unlinkSync } from 'fs';
+import { platform, homedir } from 'os';
 import type { AgentConfig, CtxEnv } from '../types/index.js';
 import { OutputBuffer } from './output-buffer.js';
 
@@ -76,6 +76,14 @@ export class AgentPTY {
       CRM_AGENT_NAME: this.env.agentName,
       CRM_TEMPLATE_ROOT: this.env.frameworkRoot,
     };
+
+    // Lean-by-default skills: run Claude against an isolated config dir (live auth
+    // symlinked in, but no user `skills/` or `plugins/`), so the agent loads only its
+    // project skills + Claude built-ins instead of the operator's entire global library.
+    // The full library stays reachable on demand via the `skill-router` skill.
+    // Opt out per agent with config.load_global_skills = true.
+    const claudeConfigDir = this.resolveIsolatedConfigDir();
+    if (claudeConfigDir) ptyEnv['CLAUDE_CONFIG_DIR'] = claudeConfigDir;
 
     // Source org-level shared secrets (orgs/{org}/secrets.env).
     // These are shared across all agents in the org: OPENAI_KEY, APIFY_TOKEN, GEMINI_API_KEY, etc.
@@ -207,6 +215,39 @@ export class AgentPTY {
       if (this.outputBuffer.isBootstrapped()) { clearInterval(promptPoll); return; }
     }, 1200);
     setTimeout(() => clearInterval(promptPoll), 20000);
+  }
+
+  /**
+   * Resolve an isolated CLAUDE_CONFIG_DIR for lean-by-default skill loading.
+   * The dir has the operator's live auth symlinked in (.credentials.json, .claude.json)
+   * but NO `skills/`/`plugins/` dirs, so Claude only loads the agent's project skills
+   * + built-ins — not the operator's entire global/plugin skill library. The full
+   * library is reachable on demand via the `skill-router` skill.
+   * Returns null (→ default, non-isolated) if opted out or on any error.
+   */
+  protected resolveIsolatedConfigDir(): string | null {
+    if ((this.config as Record<string, unknown>)['load_global_skills'] === true) return null;
+    try {
+      const home = homedir();
+      const dir = join(this.env.ctxRoot, 'claude-config');
+      mkdirSync(dir, { recursive: true });
+      const links: Array<[string, string]> = [
+        [join(home, '.claude', '.credentials.json'), join(dir, '.credentials.json')],
+        [join(home, '.claude.json'), join(dir, '.claude.json')],
+      ];
+      for (const [target, linkPath] of links) {
+        if (!existsSync(target)) continue;
+        let isLink = false;
+        try { isLink = lstatSync(linkPath).isSymbolicLink(); } catch { isLink = false; }
+        if (!isLink) {
+          try { if (existsSync(linkPath)) unlinkSync(linkPath); } catch { /* ignore */ }
+          try { symlinkSync(target, linkPath); } catch { /* ignore */ }
+        }
+      }
+      return dir;
+    } catch {
+      return null;
+    }
   }
 
   /**

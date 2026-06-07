@@ -226,6 +226,21 @@ export class FastChecker {
     // blocks stay readable. The inline `from` is collapse-sanitized (it sits in
     // the header line, not a fence).
     const safeFrom = sanitizeForPtyInjection(msg.from);
+    // UI-only (Telegram-less) deployments: a message sent from the web dashboard or
+    // mobile app carries source 'dashboard'/'mobile'. It is from the USER, not an
+    // agent — so the reply must go back to that UI via `send-mobile-reply` (which
+    // appends to logs/<agent>/outbound-messages.jsonl, the file the dashboard chat
+    // reads). Using send-message would route to an agent inbox the UI never reads,
+    // and send-telegram needs a bot that isn't configured. Telegram messages take a
+    // separate path (formatTelegramTextMessage) and are unaffected — so this is
+    // purely additive and Telegram keeps working when a bot is added later.
+    if (msg.source === 'dashboard' || msg.source === 'mobile') {
+      return `=== USER MESSAGE (${sanitizeForPtyInjection(msg.source)}) from ${safeFrom}${replyNote} [msg_id: ${msg.id}] ===
+${wrapFenceSafe(msg.text)}
+The user is waiting in the dashboard. Reply using: cortextos bus send-mobile-reply $CTX_AGENT_NAME '<your reply>' ${msg.id}
+
+`;
+    }
     return `=== AGENT MESSAGE from ${safeFrom}${replyNote} [msg_id: ${msg.id}] ===
 ${wrapFenceSafe(msg.text)}
 Reply using: cortextos bus send-message ${safeFrom} normal '<your reply>' ${msg.id}
