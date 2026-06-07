@@ -173,6 +173,9 @@ export interface AgentConfig {
    * Only applies to the claude-code runtime (Hermes never passes the flag).
    */
   dangerously_skip_permissions?: boolean;
+  // When true, the agent loads the operator's full global/plugin skill library instead
+  // of running lean via an isolated CLAUDE_CONFIG_DIR (skill-router pulls skills on demand).
+  load_global_skills?: boolean;
   working_directory?: string;
   enabled?: boolean;
   crons?: CronEntry[];

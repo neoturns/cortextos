@@ -29,6 +29,10 @@ export class AgentProcess {
   // continue-mode dead session ("No conversation found to continue") and recover
   // by respawning fresh instead of crash-looping.
   private lastSpawnMode: 'fresh' | 'continue' = 'fresh';
+  // When the current PTY was spawned (ms). The continue-mode dead-session recovery
+  // only triggers on a QUICK exit after spawn, so a genuine later crash that happens
+  // to have a stale "No conversation found" line in its log tail can't false-trigger it.
+  private lastSpawnAt: number = 0;
   private maxCrashesPerDay: number = 10;
   // CrashLoopPauser (instar-inspired): sliding-window crash detection.
   // Timestamps of recent crashes within the configured window. If the
@@ -117,6 +121,7 @@ export class AgentProcess {
       : this.buildContinuePrompt();
 
     this.lastSpawnMode = mode;
+    this.lastSpawnAt = Date.now();
     this.log(`Starting in ${mode} mode`);
     this.status = 'starting';
 
@@ -595,7 +600,8 @@ export class AgentProcess {
     // restart shouldContinue() would pick continue again → the agent never boots.
     // Recover by arming `.force-fresh` (so the next start discards the saved session)
     // and respawning fresh — WITHOUT charging the crash counter, so restarts self-heal.
-    if (this.lastSpawnMode === 'continue' && /No conversation found to continue/i.test(recentOutput)) {
+    const exitedQuickly = (Date.now() - this.lastSpawnAt) < 30000;
+    if (this.lastSpawnMode === 'continue' && exitedQuickly && /No conversation found to continue/i.test(recentOutput)) {
       this.log('Continue-mode dead session ("No conversation found to continue"). Arming .force-fresh and respawning fresh.');
       this.armForceFresh('continue-mode dead-session auto-recovery');
       this.appendCrashToRestartsLog(exitCode, 3000, 'CONTINUE_FALLBACK');
@@ -754,9 +760,15 @@ export class AgentProcess {
     // HANDOFF UX: the pickup message MUST be the first action after reading the handoff doc —
     // before cron restoration, before heartbeat, before anything else. Placing this instruction
     // immediately after the handoffBlock in the prompt ensures it is not buried.
-    const handoffUxOverride = isHandoffRestart
-      ? ' HANDOFF UX: This is a context handoff restart — your memory is intact via the handoff doc. CRITICAL: After reading the handoff document, your VERY FIRST tool call MUST be a Bash call running: cortextos bus send-telegram $CTX_TELEGRAM_CHAT_ID \'back — [what you were just working on]\' — replace the brackets with one brief plain-English sentence about your current state. Do this BEFORE running heartbeat, BEFORE any other tool call. No cron IDs, no status report, no cold-boot phrasing. Do NOT send "Booting up... one moment" (skip AGENTS.md step 1 entirely).'
-      : '';
+    // Handoff pickup message: via Telegram when configured, else via the dashboard
+    // (send-mobile-reply is broadcast-style here — no msg_id — so the operator sees the
+    // "back" note in the UI). Without this branch, a UI-only handoff would tell the
+    // agent to send-telegram, contradicting the no-Telegram onboarding instruction.
+    const handoffUxOverride = !isHandoffRestart
+      ? ''
+      : hasTelegram
+        ? ' HANDOFF UX: This is a context handoff restart — your memory is intact via the handoff doc. CRITICAL: After reading the handoff document, your VERY FIRST tool call MUST be a Bash call running: cortextos bus send-telegram $CTX_TELEGRAM_CHAT_ID \'back — [what you were just working on]\' — replace the brackets with one brief plain-English sentence about your current state. Do this BEFORE running heartbeat, BEFORE any other tool call. No cron IDs, no status report, no cold-boot phrasing. Do NOT send "Booting up... one moment" (skip AGENTS.md step 1 entirely).'
+        : ' HANDOFF UX: This is a context handoff restart — your memory is intact via the handoff doc. Telegram is NOT configured (UI-only). Do NOT run any send-telegram commands. After reading the handoff document, just resume your prior work; the dashboard reflects your status.';
     const onlineMessage = (isHandoffRestart || !hasTelegram)
       ? ''
       : ' Send a Telegram message to the user saying you are back online.';
@@ -942,7 +954,7 @@ export class AgentProcess {
   private appendCrashToRestartsLog(
     exitCode: number,
     backoffMs: number,
-    kind: 'CRASH' | 'HALTED' | 'CRASH_LOOP' | 'IMAGE_POISON_RECOVERY',
+    kind: 'CRASH' | 'HALTED' | 'CRASH_LOOP' | 'IMAGE_POISON_RECOVERY' | 'CONTINUE_FALLBACK',
   ): void {
     try {
       const logDir = join(this.env.ctxRoot, 'logs', this.name);

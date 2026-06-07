@@ -15,7 +15,7 @@
  * Index location: $CTX_ROOT/skills-index.json (falls back to ~/.cortextos/default).
  * No external dependencies.
  */
-import { readFileSync, writeFileSync, readdirSync, existsSync, statSync } from 'fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, statSync, mkdirSync } from 'fs';
 import { join, dirname, basename } from 'path';
 import { homedir } from 'os';
 
@@ -70,7 +70,12 @@ function reindex() {
       idx.push({ name, desc, path: f });
     }
   }
-  writeFileSync(INDEX_PATH, JSON.stringify(idx, null, 0), 'utf-8');
+  // Persist the index. The dir (CTX_ROOT) may not exist yet on first run — create it,
+  // and never let a write failure crash the caller (the in-memory index is still usable).
+  try {
+    mkdirSync(dirname(INDEX_PATH), { recursive: true });
+    writeFileSync(INDEX_PATH, JSON.stringify(idx, null, 0), 'utf-8');
+  } catch { /* non-fatal: return the in-memory index even if it can't be cached */ }
   return idx;
 }
 

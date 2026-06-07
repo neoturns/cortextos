@@ -47,6 +47,16 @@ export class HermesPTY extends AgentPTY {
   }
 
   /**
+   * Hermes is a separate binary: it has no Claude Code "trust folder" / "bypass
+   * permissions" first-run prompts and does not read CLAUDE_CONFIG_DIR. Returning
+   * false skips the base class's prompt-accept poller (which could otherwise inject
+   * stray keystrokes into the Hermes REPL) and the CLAUDE_CONFIG_DIR isolation.
+   */
+  protected usesClaudeConfig(): boolean {
+    return false;
+  }
+
+  /**
    * Build Hermes CLI args.
    *
    * Hermes session continuity: if ~/.hermes/state.db exists, pass --continue

@@ -190,6 +190,9 @@ export class AgentPTY {
     // isBootstrapped()'s pattern is lowercase 'permissions' (the status bar) which is
     // absent from both prompt screens, and it already excludes the trust prompt — so it
     // is reliably false during these screens and true only once the session has started.
+    // Non-Claude runtimes (Hermes) don't show these Claude Code first-run prompts,
+    // so skip the poller entirely for them — it would only risk stray keystrokes.
+    if (this.usesClaudeConfig()) {
     let trustHandled = false;
     let bypassHandled = false;
     const promptPoll = setInterval(() => {
@@ -214,7 +217,28 @@ export class AgentPTY {
       // never write a stray keystroke into the live agent session.
       if (this.outputBuffer.isBootstrapped()) { clearInterval(promptPoll); return; }
     }, 1200);
-    setTimeout(() => clearInterval(promptPoll), 20000);
+    // Backstop: stop polling after 20s. If we get here without the session having
+    // bootstrapped, the agent may be blocked at a first-run prompt we never detected
+    // (e.g. a slow/IO-saturated host rendered it after the window). Make that visible
+    // and send a best-effort Down+Enter so the agent isn't left silently stuck.
+    setTimeout(() => {
+      clearInterval(promptPoll);
+      if (this.pty && !this.outputBuffer.isBootstrapped()) {
+        console.warn(`[agent-pty] ${this.env.agentName}: prompt-accept window elapsed without bootstrap; sending best-effort accept keystrokes`);
+        try { this.pty.write('\x1b[B'); setTimeout(() => { if (this.pty) this.pty.write('\r'); }, 200); } catch { /* ignore */ }
+      }
+    }, 20000);
+    }
+  }
+
+  /**
+   * Whether this runtime uses Claude Code's config dir + first-run prompts.
+   * True for the Claude runtime (default); HermesPTY overrides to false since
+   * Hermes is a separate binary that has no bypass/trust prompts and does not
+   * read CLAUDE_CONFIG_DIR.
+   */
+  protected usesClaudeConfig(): boolean {
+    return true;
   }
 
   /**
@@ -226,22 +250,38 @@ export class AgentPTY {
    * Returns null (→ default, non-isolated) if opted out or on any error.
    */
   protected resolveIsolatedConfigDir(): string | null {
-    if ((this.config as Record<string, unknown>)['load_global_skills'] === true) return null;
+    if (!this.usesClaudeConfig()) return null; // non-Claude runtime: no CLAUDE_CONFIG_DIR
+    if (this.config.load_global_skills === true) return null;
     try {
       const home = homedir();
-      const dir = join(this.env.ctxRoot, 'claude-config');
+      // PER-AGENT dir: agents must not share one .claude.json/settings.json — Claude
+      // Code mutates those at runtime (model prefs, permission mode), so a shared dir
+      // means the last writer silently clobbers every other agent's session state and
+      // permission gates. Auth files below are symlinked to the operator's shared
+      // credentials, so per-agent isolation costs no extra auth setup.
+      const dir = join(this.env.ctxRoot, 'claude-config', this.env.agentName);
       mkdirSync(dir, { recursive: true });
       const links: Array<[string, string]> = [
         [join(home, '.claude', '.credentials.json'), join(dir, '.credentials.json')],
         [join(home, '.claude.json'), join(dir, '.claude.json')],
       ];
       for (const [target, linkPath] of links) {
-        if (!existsSync(target)) continue;
+        if (!existsSync(target)) continue; // operator has no such auth file — skip
         let isLink = false;
         try { isLink = lstatSync(linkPath).isSymbolicLink(); } catch { isLink = false; }
         if (!isLink) {
-          try { if (existsSync(linkPath)) unlinkSync(linkPath); } catch { /* ignore */ }
-          try { symlinkSync(target, linkPath); } catch { /* ignore */ }
+          // Always attempt to remove any pre-existing entry — including a broken/
+          // dangling symlink that existsSync() would miss — so symlinkSync can't EEXIST.
+          try { unlinkSync(linkPath); } catch { /* ENOENT is fine */ }
+          try {
+            symlinkSync(target, linkPath);
+          } catch (e) {
+            // If symlinks aren't permitted (e.g. Windows without Developer Mode),
+            // do NOT hand back an auth-less config dir — that crash-loops the agent
+            // with auth errors. Fall back to the default (non-isolated) config.
+            console.warn(`[agent-pty] ${this.env.agentName}: CLAUDE_CONFIG_DIR symlink failed (${String(e)}); using default config (skills not isolated)`);
+            return null;
+          }
         }
       }
       return dir;
