@@ -25,6 +25,10 @@ export class AgentProcess {
   private pty: AgentPTY | CodexAppServerPTY | null = null;
   private sessionTimer: ReturnType<typeof setTimeout> | null = null;
   private crashCount: number = 0;
+  // Mode the current PTY was spawned with — used by handleExit to detect a
+  // continue-mode dead session ("No conversation found to continue") and recover
+  // by respawning fresh instead of crash-looping.
+  private lastSpawnMode: 'fresh' | 'continue' = 'fresh';
   private maxCrashesPerDay: number = 10;
   // CrashLoopPauser (instar-inspired): sliding-window crash detection.
   // Timestamps of recent crashes within the configured window. If the
@@ -112,6 +116,7 @@ export class AgentProcess {
       ? this.buildStartupPrompt()
       : this.buildContinuePrompt();
 
+    this.lastSpawnMode = mode;
     this.log(`Starting in ${mode} mode`);
     this.status = 'starting';
 
@@ -580,6 +585,27 @@ export class AgentProcess {
           this.start().catch(err => this.log(`Image-poison restart failed: ${err}`));
         }
       }, 5000);
+      return;
+    }
+
+    // Continue-mode dead-session auto-recovery (companion to the image-poison block).
+    // When the agent is spawned with `--continue` but its saved conversation is
+    // missing/unresumable (stale or empty .jsonl from a prior failed session),
+    // Claude Code prints "No conversation found to continue" and exits. On the next
+    // restart shouldContinue() would pick continue again → the agent never boots.
+    // Recover by arming `.force-fresh` (so the next start discards the saved session)
+    // and respawning fresh — WITHOUT charging the crash counter, so restarts self-heal.
+    if (this.lastSpawnMode === 'continue' && /No conversation found to continue/i.test(recentOutput)) {
+      this.log('Continue-mode dead session ("No conversation found to continue"). Arming .force-fresh and respawning fresh.');
+      this.armForceFresh('continue-mode dead-session auto-recovery');
+      this.appendCrashToRestartsLog(exitCode, 3000, 'CONTINUE_FALLBACK');
+      this.status = 'crashed';
+      this.notifyStatusChange();
+      setTimeout(() => {
+        if (this.status === 'crashed') {
+          this.start().catch(err => this.log(`Continue-fallback restart failed: ${err}`));
+        }
+      }, 3000);
       return;
     }
 
